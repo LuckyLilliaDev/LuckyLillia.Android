@@ -1,5 +1,5 @@
 param(
-    [string]$Source = "D:\code\QQRobot\LuckyLillia\LuckyLillia.Bot\logo.jpg",
+    [string]$Source = "$PSScriptRoot\..\..\LuckyLillia.Bot\logo.jpg",
     [string]$ResDir = "$PSScriptRoot\..\app\src\main\res"
 )
 
