@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">幸运莉莉娅</string>
+    <string name="notification_channel_name">幸运莉莉娅运行服务</string>
+    <string name="notification_channel_desc">保持幸运莉莉娅在后台运行并显示实时状态</string>
+</resources>

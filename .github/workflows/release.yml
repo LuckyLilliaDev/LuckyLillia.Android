@@ -1,0 +1,247 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      llbot_tag:
+        description: 'LuckyLillia.Bot release tag to bundle (e.g. latest or v9.0.12)'
+        required: false
+        default: 'latest'
+        type: string
+      node_runtime_ref:
+        description: 'LuckyLilliaDev/NodeRuntime git ref containing scripts/build-android.mjs'
+        required: false
+        default: 'main'
+        type: string
+      publish_release:
+        description: 'Publish LuckyLillia-android-arm64.apk to a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-android:
+    name: Build Standalone Core APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    env:
+      LLBOT_REPO: LuckyLilliaDev/LuckyLilliaBot
+      NODERUNTIME_REPO: LuckyLilliaDev/NodeRuntime
+      LLBOT_TAG: ${{ inputs.llbot_tag || 'latest' }}
+      NODERUNTIME_REF: ${{ inputs.node_runtime_ref || 'main' }}
+      SHOULD_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
+    steps:
+      - name: Checkout LuckyLillia.Android
+        uses: actions/checkout@v4
+
+      # NOTE: LuckyLilliaDev/NodeRuntime must have `scripts/build-android.mjs` and
+      # `scripts/lib/` pushed to the target ref (`node_runtime_ref`, default `main`).
+      - name: Checkout NodeRuntime
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NODERUNTIME_REPO }}
+          ref: ${{ env.NODERUNTIME_REF }}
+          path: _upstream/NodeRuntime
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java 23
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '23'
+
+      - name: Setup Android SDK (API 37 & Build-Tools 36.0.0)
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
+
+      - name: Cache Termux ARM64 NodeRuntime .deb packages
+        uses: actions/cache@v4
+        with:
+          path: _upstream/NodeRuntime/.cache/android-arm64
+          key: ${{ runner.os }}-termux-node-arm64-${{ hashFiles('_upstream/NodeRuntime/scripts/build-android.mjs') }}
+          restore-keys: |
+            ${{ runner.os }}-termux-node-arm64-
+
+      - name: Build & verify Android ARM64 Node.js runtime
+        working-directory: _upstream/NodeRuntime
+        run: |
+          if [ ! -f scripts/build-android.mjs ]; then
+            echo "::error::scripts/build-android.mjs not found in ${NODERUNTIME_REPO}@${NODERUNTIME_REF}. Push NodeRuntime Android bundler first."
+            exit 1
+          fi
+          node scripts/build-android.mjs
+          node scripts/build-android.mjs --verify
+
+      # Core-only guarantee: downloads ONLY LuckyLillia.zip (core dist/) from
+      # LuckyLillia.Bot Releases — zero NTQQ or third-party protocol plugins bundled.
+      - name: Download LuckyLillia.Bot core release (LuckyLillia.zip)
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/llbot-dist"
+          ZIP_FILE="${RUNNER_TEMP}/LuckyLillia.zip"
+          rm -rf "${DIST_DIR}" "${ZIP_FILE}"
+          mkdir -p "${DIST_DIR}"
+
+          if [ "${LLBOT_TAG}" = "latest" ]; then
+            DOWNLOAD_URL="https://github.com/${LLBOT_REPO}/releases/latest/download/LuckyLillia.zip"
+          else
+            DOWNLOAD_URL="https://github.com/${LLBOT_REPO}/releases/download/${LLBOT_TAG}/LuckyLillia.zip"
+          fi
+
+          echo "Downloading core archive: ${DOWNLOAD_URL}"
+          curl -fSL --retry 3 --retry-delay 5 -o "${ZIP_FILE}" "${DOWNLOAD_URL}"
+          unzip -q "${ZIP_FILE}" -d "${DIST_DIR}"
+
+          # Support either flat archive root (llbot.js at root) or single dist/ subdir
+          if [ ! -f "${DIST_DIR}/llbot.js" ] && [ -f "${DIST_DIR}/dist/llbot.js" ]; then
+            LLBOT_RESOLVED_DIR="${DIST_DIR}/dist"
+          else
+            LLBOT_RESOLVED_DIR="${DIST_DIR}"
+          fi
+
+          for req in llbot.js llbot-manager.js llbot-core.js package.json webui/index.html; do
+            if [ ! -f "${LLBOT_RESOLVED_DIR}/${req}" ]; then
+              echo "::error::Missing expected core file in LuckyLillia.zip: ${req}"
+              exit 1
+            fi
+          done
+
+          echo "LLBOT_DIST_DIR=${LLBOT_RESOLVED_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NODE_RUNTIME_DIR=${GITHUB_WORKSPACE}/_upstream/NodeRuntime/dist/android-arm64" >> "${GITHUB_ENV}"
+
+      - name: Sync core runtime assets into Android project
+        id: sync_assets
+        env:
+          # Enforce core-only APK on CI (never bundle NTQQ, WebQQ, or third-party plugins)
+          LLBOT_ANDROID_BUNDLE_NTQQ: '0'
+          LLBOT_ANDROID_BUNDLE_WEBQQ: '0'
+        run: |
+          set -euo pipefail
+          node scripts/sync-assets.mjs
+          cat app/src/main/assets/bundle-manifest.json
+          BOT_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('app/src/main/assets/bundle-manifest.json','utf8')).bot.version")"
+          echo "bot_version=${BOT_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure release signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] || [ -z "${ANDROID_KEY_ALIAS}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD or ANDROID_KEY_ALIAS is missing."
+              exit 1
+            fi
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_FILE}"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "has_signing_key=true" >> "${GITHUB_OUTPUT}"
+            echo "Release signing keystore decoded."
+          else
+            if [ "${SHOULD_PUBLISH}" = "true" ]; then
+              echo "::error::Publishing a release requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS (and optional ANDROID_KEY_PASSWORD) secrets."
+              exit 1
+            fi
+            echo "has_signing_key=false" >> "${GITHUB_OUTPUT}"
+            echo "No release signing secrets configured; running unsigned/debug dry-run build."
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android APK
+        id: build_apk
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          if [ "${{ steps.signing.outputs.has_signing_key }}" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            BUILD_VARIANT="release"
+          else
+            ./gradlew assembleDebug --no-daemon --stacktrace
+            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+            BUILD_VARIANT="debug"
+          fi
+          echo "apk_src=${APK_SRC}" >> "${GITHUB_OUTPUT}"
+          echo "variant=${BUILD_VARIANT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify APK alignment, signature, app label, and core-only contents
+        run: |
+          set -euo pipefail
+          APK_SRC="${{ steps.build_apk.outputs.apk_src }}"
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+
+          echo "=== Verifying 16 KB zipalign ==="
+          "${BUILD_TOOLS}/zipalign" -c -P 16 4 "${APK_SRC}"
+
+          echo "=== Verifying APK signature ==="
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${APK_SRC}"
+
+          echo "=== Verifying badging (app label & package) ==="
+          BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "${APK_SRC}")"
+          echo "${BADGING}" | grep -E "^(package:|application-label:|launchable-activity:)"
+          echo "${BADGING}" | grep -Fq "application-label:'幸运莉莉娅'"
+          echo "${BADGING}" | grep -E "^launchable-activity:" | grep -Fq "label='幸运莉莉娅'"
+
+          echo "=== Verifying core-only contents (zero pre-bundled plugins or native addons) ==="
+          if unzip -Z1 "${APK_SRC}" | grep -E "(liblucky_lillia_ntqq\.so|assets/plugin-.*\.zip)"; then
+            echo "::error::Forbidden pre-bundled plugin artifact found inside core-only APK!"
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "${APK_SRC}" "dist/LuckyLillia-android-arm64.apk"
+          (cd dist && sha256sum LuckyLillia-android-arm64.apk > LuckyLillia-android-arm64.apk.sha256)
+          ls -lh dist/
+          cat dist/LuckyLillia-android-arm64.apk.sha256
+
+      - name: Clean up decoded signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuckyLillia-android-arm64-${{ steps.build_apk.outputs.variant }}
+          path: |
+            dist/LuckyLillia-android-arm64.apk
+            dist/LuckyLillia-android-arm64.apk.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ env.SHOULD_PUBLISH == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.sync_assets.outputs.bot_version) }}
+          generate_release_notes: true
+          files: |
+            dist/LuckyLillia-android-arm64.apk
+            dist/LuckyLillia-android-arm64.apk.sha256

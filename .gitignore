@@ -1,0 +1,30 @@
+# Gradle & build artifacts
+.gradle/
+build/
+app/build/
+dist/
+_upstream/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+
+# Local signing keystores (never commit private keys)
+keystore/
+*.jks
+*.keystore
+
+# Generated synced runtime binaries & archives (produced by `node scripts/sync-assets.mjs`)
+app/src/main/jniLibs/arm64-v8a/*.so
+app/src/main/assets/llbot-dist.zip
+app/src/main/assets/plugin-*.zip
+app/src/main/assets/tls/cert.pem
+app/src/main/assets/bundle-manifest.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+
+# Local signing passwords for keystore/release.jks
+keystore.properties
