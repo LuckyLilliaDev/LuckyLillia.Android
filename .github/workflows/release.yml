@@ -64,8 +64,12 @@ jobs:
           distribution: temurin
           java-version: '23'
 
+      # The action installs `tools platform-tools` by default, and the obsolete `tools` package
+      # no longer exists in the SDK repository, so sdkmanager fails. Install only platform-tools here.
       - name: Setup Android SDK (API 37 & Build-Tools 36.0.0)
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install required Android SDK packages
         run: |
