@@ -166,6 +166,9 @@ class NodeProcessManager(
         env["NODE_ENV"] = "production"
         env["NO_COLOR"] = "1"
         env["FORCE_COLOR"] = "0"
+        // Keep Android x86_64 ndk_translation (Berberis) on tier-1 lite JIT; its tier-2 HeavyOptimizeRegion
+        // asserts on VMProtect ARM64 regions. Ignored on native ARM64 devices.
+        env["BERBERIS_MODE"] = "lite-translate-or-interpret"
 
         log.system("启动 LLBot: ${cfg.bindHost}:${cfg.webuiPort} (Node ${manifest.nodeVersion})")
 
