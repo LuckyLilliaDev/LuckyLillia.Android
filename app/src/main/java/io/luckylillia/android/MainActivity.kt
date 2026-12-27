@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
@@ -22,6 +23,10 @@ import io.luckylillia.android.service.BotForegroundService
 import io.luckylillia.android.ui.MainScreen
 import io.luckylillia.android.ui.MainTab
 import io.luckylillia.android.ui.theme.LuckyLilliaTheme
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
@@ -34,6 +39,7 @@ class MainActivity : ComponentActivity() {
     private val notificationGrantedState = mutableStateOf(true)
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private val fileStageExecutor = Executors.newSingleThreadExecutor()
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -48,11 +54,21 @@ class MainActivity : ComponentActivity() {
         pendingFileCallback = null
         if (callback == null) return@registerForActivityResult
 
-        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-            ?: result.data?.clipData?.let { clip ->
-                Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+        val rawUris = extractChooserUris(result.resultCode, result.data)
+        if (rawUris.isNullOrEmpty()) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        // Copy content:// URIs into app-private cache before handing them to WebView:
+        // OEM/third-party file pickers frequently drop extensions or revoke temporary
+        // provider grants before the user confirms and starts the upload.
+        fileStageExecutor.execute {
+            val staged = runCatching { stageChooserUris(rawUris) }.getOrDefault(rawUris)
+            runOnUiThread {
+                runCatching { callback.onReceiveValue(staged) }
             }
-        callback.onReceiveValue(uris)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,6 +105,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshSystemPermissions()
+    }
+
+    override fun onDestroy() {
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
+        fileStageExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun handleLaunchIntent(intent: Intent?, isInitialCreate: Boolean) {
@@ -170,6 +193,95 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun extractChooserUris(resultCode: Int, data: Intent?): Array<Uri>? {
+        if (resultCode != RESULT_OK || data == null) return null
+        WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+        data.clipData?.let { clip ->
+            val items = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it)?.uri }
+            if (items.isNotEmpty()) return items.toTypedArray()
+        }
+        return data.data?.let { arrayOf(it) }
+    }
+
+    private fun stageChooserUris(uris: Array<Uri>): Array<Uri> {
+        val uploadRoot = File(cacheDir, "web-upload").apply { mkdirs() }
+        pruneStaleStagedUploads(uploadRoot)
+        return Array(uris.size) { index ->
+            val uri = uris[index]
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                uri
+            } else {
+                stageContentUri(uri, uploadRoot) ?: uri
+            }
+        }
+    }
+
+    private fun stageContentUri(uri: Uri, uploadRoot: File): Uri? {
+        val batchDir = File(uploadRoot, UUID.randomUUID().toString()).apply { mkdirs() }
+        val rawName = queryDisplayName(uri) ?: uri.lastPathSegment?.substringAfterLast('/') ?: "upload.bin"
+        val safeName = sanitizeFilename(rawName)
+        val target = File(batchDir, safeName)
+        return try {
+            val copiedBytes = contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(target).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            } ?: 0L
+            if (copiedBytes <= 0L || !target.isFile || target.length() <= 0L) {
+                batchDir.deleteRecursively()
+                return null
+            }
+            val finalFile = ensureArchiveExtensionFromMagic(target)
+            Uri.fromFile(finalFile)
+        } catch (_: Throwable) {
+            batchDir.deleteRecursively()
+            null
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (col >= 0 && cursor.moveToFirst()) cursor.getString(col)?.takeIf { it.isNotBlank() } else null
+        }
+    }.getOrNull()
+
+    private fun sanitizeFilename(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = base.replace(Regex("[\\u0000-\\u001F]"), "_").trim('.')
+        return cleaned.ifEmpty { "upload.bin" }
+    }
+
+    private fun ensureArchiveExtensionFromMagic(file: File): File {
+        val lower = file.name.lowercase()
+        if (lower.endsWith(".zip") || lower.endsWith(".tgz") || lower.endsWith(".tar.gz")) {
+            return file
+        }
+        val header = ByteArray(4)
+        val read = runCatching {
+            file.inputStream().use { it.read(header) }
+        }.getOrDefault(0)
+        val suffix = when {
+            read >= 4 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                (header[2] == 0x03.toByte() || header[2] == 0x05.toByte()) -> ".zip"
+            read >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte() -> ".tgz"
+            else -> return file
+        }
+        val renamed = File(file.parentFile, file.name + suffix)
+        return if (file.renameTo(renamed)) renamed else file
+    }
+
+    private fun pruneStaleStagedUploads(uploadRoot: File) {
+        val cutoff = System.currentTimeMillis() - STAGED_UPLOAD_TTL_MS
+        uploadRoot.listFiles()?.forEach { entry ->
+            if (entry.lastModified() < cutoff) {
+                runCatching { entry.deleteRecursively() }
+            }
+        }
+    }
+
     /**
      * Builds a file-picker intent that supports multiple `accept` entries and non-standard
      * extensions (such as `.tgz` / `.tar.gz`). Android's default [WebChromeClient.FileChooserParams.createIntent]
@@ -179,6 +291,7 @@ class MainActivity : ComponentActivity() {
     private fun buildFileChooserIntent(params: WebChromeClient.FileChooserParams?): Intent {
         val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
@@ -242,5 +355,6 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_SHOW_MENU = "show_menu"
 
         private val AMBIGUOUS_ARCHIVE_EXTENSIONS = setOf("tgz", "gz", "tar", "bz2", "xz", "7z", "rar")
+        private const val STAGED_UPLOAD_TTL_MS = 30L * 60L * 1000L
     }
 }
